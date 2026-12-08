@@ -23,11 +23,12 @@ agent_created: true
 
 ## 一、适用场景与前提
 
-**适用**：标准分幅扫描图（1:1万 最常见，也含 1:5千/1:2.5万 的同类），文件名含图幅号，如：
-```
-(簕竹圩)F49G034021.tif
-F49G035014（那透）.tif
-```
+**适用**：标准分幅扫描图（1:1万 最常见，也含 1:5千/1:2.5万 的同类），文件名含图幅号，两种常见命名都支持：
+
+| 命名方式 | 示例 | 说明 |
+|---|---|---|
+| 新式 10 位 | `(簕竹圩)F49G034021.tif`、`F49G035014（那透）.tif` | GB/T 13989 新图号 |
+| 旧式 1:10万 派生 | `F-49-66-20 木头塘圩.tif`、`F-49-66-(20).tif` | GB/T 13989-1992 老图号（2000 年代前印刷的图多用这个） |
 
 **前提**：
 1. 文件名里能提取出图幅号（`F49G034021` 这种）
@@ -49,6 +50,15 @@ F49G035014（那透）.tif
 - 列 21 → 东经 = 108° + (21−1)×3.75′ = 108° + 1°15′ = **109°15′E**，东至 109°18′45″
 
 > 图幅号里的 `G` 是比例尺代码（G=1:1万，E=1:5万，D=1:10万…）。只认 `G` 的情况见代码里的 `parse_sheet_no`。
+
+**旧式图号换算**（`F-49-66-20`，代码里已实现）：
+
+- `F-49` = 1:100万 图幅（带宽字母 + 6° 带号）
+- `66` = 该百幅内 **1:10万** 图幅号，1~144，**12 行 × 12 列**，自北向南、自西向东
+- `20` = 该 1:10万 图幅内 **1:1万** 图号，1~64，**8 行 × 8 列**，同样自北向南、自西向东
+- 换算成 1:100万 内的全局行列号：
+  `全局行 = (ceil(66/12)−1)×8 + ceil(20/8)`、`全局列 = ((66−1) mod 12)×8 + ((20−1) mod 8)+1`
+  → 上例等效于 `F49G043044`（22°15′N 起、110°41′15″E 起），与图内注记一致
 
 ## 三、怎么用
 
@@ -76,8 +86,14 @@ python scripts/topo_mosaic.py \
 | `--base-lat` / `--base-lon` | 1:100万 图幅西北角（F49=24/108） | 24.0 / 108.0 |
 | `--keep-single` | 同时保留各单幅带坐标 tif | 不保留 |
 | `--skip-frame` | 跳过图廓检测（图已裁好时） | 不跳过 |
-| `--remove-black` | 拼接完自动出「去黑边透明版」（黑边设为 NoData） | 不生成 |
-| `--black-threshold` | 去黑边阈值：值 ≤ 该值的像素设为 NoData | 0（纯黑） |
+| `--remove-black` | 拼接完自动出「去黑边透明版」（黑边设为透明） | 不生成 |
+| `--black-threshold` | 去黑边阈值：值 ≤ 该值的像素设为透明 | 0（纯黑） |
+
+> **扫描 dpi 不用传**：检测时会自动在整档 dpi（150~1000）里定标，300/600 dpi 混扫也能过。
+
+> ⚠️ **二值图（1 位黑白扫描）别开 `--remove-black`**：这类图里「墨线」本身就是纯黑 0，
+> 阈值 0 会把等高线、注记一起变透明。缺幅的空白格本身已由 alpha 波段处理（透明），
+> 不需要再去黑边。
 
 ### 方式 B：分步 / 定制
 
@@ -85,13 +101,15 @@ python scripts/topo_mosaic.py \
 ```python
 from topo_frame import detect_frame, parse_sheet_no
 d = detect_frame("某幅.tif", row=37, col=21)
-# d: ang(倾斜角), L/R/T/B(内图廓四边), werr/herr(检测误差)
+# d: ang(倾斜角), L/R/T/B(内图廓四边), werr/herr(结构残差), dpi(实测扫描分辨率),
+#    method('structural'/'size'), inset(内图廓相对外图廓的内缩量,px)
 ```
 
 ## 四、输出
 
-- `<out>/<name>.tif`：拼接成果，**EPSG:4490（CGCS2000 地理坐标）**，LZW 压缩，内置金字塔，缺幅处透明（dataset mask）
-- `<out>/<name>_去黑边.tif`：去黑边透明版（`--remove-black` 时生成），黑边（图幅网格里无图覆盖的空白格）设为 NoData，Pro 里显示为透明
+- `<out>/<name>.tif`：拼接成果，**EPSG:4490（CGCS2000 地理坐标）**，LZW 压缩，**单文件自包含**：
+  RGB + Alpha 第 4 波段（缺幅格透明）、5 级内部金字塔（无外挂 .ovr）
+- `<out>/<name>_去黑边.tif`：去黑边透明版（`--remove-black` 时生成），网格里无图覆盖的空格设为透明
 - `<out>/<name>_log.txt`：逐幅日志，含每幅纠偏角和检测误差（**用于挑出异常幅**）
 - `<out>/单幅_geo/`：各单幅（`--keep-single` 时）
 
@@ -120,7 +138,17 @@ d = detect_frame("某幅.tif", row=37, col=21)
 12. **大图建金字塔别在 Python 里反复调**：5GB 大图 `BuildOverviews` 易超时被 SIGTERM 中断，产出**全 0 坏金字塔**（主波段正常、overview 全黑）。正确流程：`gdaladdo -clean` 清掉坏金字塔，再用命令行 `gdaladdo -r average <file> 2 4 8 16 32` 后台重建。
 13. **损坏源图先探测**：`gdal.Open` 能打开 ≠ 能读全（LZW 损坏会中途报错）。逐块 `ReadAsArray` 探测可读范围；读不出的幅直接留空 + mask 标记，别硬拼（硬拼会卡死/乱码）。
 14. **拼完有黑边是正常的**：拼的是图幅网格外接矩形，行政边界外的空白格是黑的。去黑边必须**显式写 mask band**（值≤阈值 → mask=0 无效），不能只靠 `gdal_translate -a_nodata`——后者只写 nodata 元数据，Pro 可能把它误判成 alpha 通道（maskFlags=2 而非 GMF_NODATA=4），导致黑边根本不透明。且要**分块（tile）读写**，整幅 ReadAsArray 会内存爆（8GB 波段 → 25GB 内存）。
-15. **`gdal_translate` 重写后金字塔会丢**：去黑边（或任何 gdal_translate 转出的文件）**不会自动带 overview**，必须再用 `gdaladdo -r average <file> 2 4 8 16 32` 重建。否则 Pro 加载大图会显示不全、拖拽空白、加载极慢（症状：局部灰块/空白）。主脚本 `--remove-black` 已自动做「显式 mask + 分块 + 重建金字塔」三步。
+15. **`gdal_translate` 重写后金字塔会丢**：去黑边（或任何 gdal_translate 转出的文件）**不会自动带 overview**，必须重建。否则 Pro 加载大图会显示不全、拖拽空白、加载极慢（症状：局部灰块/空白）。
+16. **同批扫描件 dpi 可能不一样（300 / 600 混扫）**。此时「按理论像素尺寸配间距」会静默错检：方里网、格网线都是平行长线，任何尺寸都能被某些平行线凑出来（实测 300 dpi 图上稳定选中 150/200/250/350 dpi 的假框，`werr/herr` 反而只有几像素）。**正确做法是结构法**（`_detect_structural`）：
+    - 外图廓 = 画面内最外侧的长线（左右/上下各取边缘 5 个峰做候选，不按强度硬筛，噪声图里外框可能比方里网还淡）
+    - 内图廓 = 外图廓内缩 d，d 由**左侧和上侧实测**（四边等距，实测 8.1 mm ≈ 幅宽的 1.3%）
+    - 用三个与 dpi 无关的约束筛假框：外框宽高比 ≈ 图幅理论宽高比（1.391，容差 4%）、左缩量 ≈ 上缩量、缩量 ≈ 幅宽 1.3%
+    - 通过筛选的候选里取**面积最大**者（真外图廓一定比内部假框大）
+17. **金字塔必须是「内部」的**：`ds.BuildOverviews(...)` 在 GDAL 3.11 上只写**外挂 `.ovr`**（tif 单独拷走金字塔就丢，ArcGIS 里拖拽/缩放变慢），在带 mask 的文件上还会警告 mask 无金字塔。可靠流程 = 先 `BuildOverviews` 生成 .ovr，再 `gdal.Translate(..., COPY_SRC_OVERVIEWS=YES)` 重写一份把金字塔内嵌进 IFD，然后删掉 .ovr。本机 `gdaladdo.exe` 命令行不可用（exit 127，缺 DLL），别依赖它。
+18. **进度回调参数**：`BuildOverviews(rtype, levels, callback=gdal.TermProgress_nocb)`。写成 `options=gdal.TermProgress_nocb` 会报 `Argument must be dictionary or sequence of strings`，而且主波段写完后才发现失败，等于白跑。
+19. **手写 WKT 极易缺括号**：`GEOGCS[...DATUM[...PRIMEM[..],UNIT[..]]` 这种手写串漏一层就会在 `SetProjection` 时报 `missing ]`，且异常发生在建数据集之后。直接用 `osr.SpatialReference(); ImportFromEPSG(4490); ExportToWkt()`。
+20. **透明用 alpha 波段，别用 per-dataset mask**：带内部 mask 的 GTiff 建不了内部金字塔（只能退化外挂 .ovr + mask 无金字塔），且 `CreateMaskBand()` 返回的是状态码。改成 **4 波段 RGB+Alpha**（`GetRasterBand(4).SetColorInterpretation(GCI_AlphaBand)`），Pro/QGIS 都直接认透明，金字塔也能正常内嵌。
+21. **二值图（1 位黑白）没有「黑边色差」概念，只有「黑=墨」**：这类图里地物线本身值就是 0，`--remove-black` 阈值 0 会把等高线和注记一起抹透明。缺幅空白格本来就由 alpha=0 处理，不需要再去黑边。
 
 ## 六、质量基准
 

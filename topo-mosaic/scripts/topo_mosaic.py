@@ -49,16 +49,106 @@ gdal.UseExceptions()
 Image.MAX_IMAGE_PIXELS = None
 
 # CGCS2000 地理坐标 WKT（EPSG:4490）
-PRJ_WKT = ('GEOGCS["China Geodetic Coordinate System 2000",DATUM["China_2000",'
-           'SPHEROID["CGCS2000",6378137,298.257222101],PRIMEM["Greenwich",0],'
-           'UNIT["degree",0.0174532925199433,AUTHORITY["EPSG","9122"]],'
-           'AUTHORITY["EPSG","4490"]]')
+# 说明：不要手写 WKT——手写极易漏括号/放错层级（GEOGCS/DATUM/PRIMEM/UNIT 嵌套），
+# gdal 会报 "missing ]"。优先用 osr 生成，取不到再用字面量兜底。
+try:
+    _srs = osr.SpatialReference()
+    _srs.ImportFromEPSG(4490)
+    PRJ_WKT = _srs.ExportToWkt()
+except Exception:
+    PRJ_WKT = ('GEOGCS["China Geodetic Coordinate System 2000",'
+               'DATUM["China_2000",'
+               'SPHEROID["CGCS2000",6378137,298.257222101,AUTHORITY["EPSG","1024"]],'
+               'AUTHORITY["EPSG","1043"]],'
+               'PRIMEM["Greenwich",0,AUTHORITY["EPSG","8901"]],'
+               'UNIT["degree",0.0174532925199433,AUTHORITY["EPSG","9122"]],'
+               'AUTHORITY["EPSG","4490"]]')
 
 
 def detect(path, row, col, base_lat, base_lon):
     """对一幅图做图廓检测（复用 topo_frame.detect_frame）"""
     from topo_frame import detect_frame
     return detect_frame(path, row, col, base_lat=base_lat, base_lon=base_lon)
+
+
+def build_overviews_internal(path, log):
+    """给成果 tif 建「内部」金字塔（单文件交付，不产生外挂 .ovr）
+
+    踩坑记录：
+      1. 直接调 ds.BuildOverviews(...) 时 GDAL 只写外挂 .ovr（tif 单独拷走金字塔就丢，
+         ArcGIS 里拖拽变慢/显示空白）。
+      2. BuildOverviews 的进度回调是 callback 关键字，写成 options= 会报
+         "Argument must be dictionary or sequence of strings"。
+      3. 本机 gdaladdo.exe 命令行不可用（exit 127）。
+    可靠做法：先 BuildOverviews 生成外挂 .ovr，再用 gdal.Translate +
+    COPY_SRC_OVERVIEWS=YES 重写一份——这样金字塔被内嵌进 tif 的 IFD。
+    """
+    try:
+        gdal.SetConfigOption("COMPRESS_OVERVIEW", "LZW")
+        gdal.SetConfigOption("GDAL_NUM_THREADS", "ALL_CPUS")
+        ds = gdal.Open(path, gdal.GA_Update)
+        ds.BuildOverviews("AVERAGE", [2, 4, 8, 16, 32], callback=gdal.TermProgress_nocb)
+        ds = None
+
+        tmp = path + ".ovrtmp.tif"
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        co = ["COMPRESS=LZW", "PREDICTOR=2", "TILED=YES", "BLOCKXSIZE=512",
+              "BLOCKYSIZE=512", "BIGTIFF=YES", "COPY_SRC_OVERVIEWS=YES",
+              "NUM_THREADS=ALL_CPUS"]
+        src_n = gdal.Open(path).RasterCount
+        if src_n >= 4:
+            co += ["PHOTOMETRIC=RGB", "ALPHA=YES"]
+        gdal.Translate(tmp, path, options=gdal.TranslateOptions(format="GTiff",
+                                                               creationOptions=co))
+        chk = gdal.Open(tmp)
+        n = chk.GetRasterBand(1).GetOverviewCount()
+        chk = None
+        if n > 0:
+            os.replace(tmp, path)
+            ovr = path + ".ovr"
+            if os.path.exists(ovr):
+                os.remove(ovr)
+            log("   内部金字塔 %d 级（已内嵌，无外挂 .ovr）" % n)
+        else:
+            os.remove(tmp)
+            log("   !! 内部金字塔为空，保留外挂 .ovr")
+    except Exception as e:
+        log("   !! 建金字塔失败：%s（成果本身可用，Pro 打开时会自建金字塔）" % e)
+
+
+def _find_gdaladdo():
+    """找 gdaladdo.exe：PATH → 当前 Python 环境的 Library/bin → ArcGIS Pro 默认路径"""
+    import shutil
+    p = shutil.which("gdaladdo")
+    if p:
+        return p
+    for c in (os.path.join(sys.prefix, "Library", "bin", "gdaladdo.exe"),
+              r"D:\Program Files\ArcGIS\Pro\bin\Python\envs\arcgispro-py3\Library\bin\gdaladdo.exe",
+              r"C:\Program Files\ArcGIS\Pro\bin\Python\envs\arcgispro-py3\Library\bin\gdaladdo.exe"):
+        if os.path.exists(c):
+            return c
+    return None
+
+
+def rebuild_overviews(path, log):
+    """用 gdaladdo 命令行重建金字塔（Python 里 BuildOverviews 在大图上易超时/被中断）"""
+    import subprocess
+    addo = _find_gdaladdo()
+    if not addo:
+        log("   !! 找不到 gdaladdo，跳过金字塔重建（Pro 里可能加载缓慢）")
+        return False
+    r = subprocess.run([addo, "-r", "average",
+                        "--config", "COMPRESS_OVERVIEW", "LZW",
+                        "--config", "BIGTIFF_OVERVIEW", "YES",
+                        "--config", "GDAL_NUM_THREADS", "ALL_CPUS",
+                        path, "2", "4", "8", "16", "32"],
+                       capture_output=True, text=True)
+    if r.returncode == 0:
+        log("金字塔重建完成（gdaladdo）")
+        return True
+    log("   !! 金字塔重建失败: %s" % (r.stderr[-300:] if r.stderr else "unknown"))
+    return False
 
 
 def main():
@@ -98,7 +188,7 @@ def main():
     for f in files:
         r = parse_sheet_no(os.path.basename(f))
         if r:
-            sheets.append((r[1], r[2], f))
+            sheets.append((r[1], r[2], f, r[0]))
     if not sheets:
         log("!! 未找到任何可解析图幅号的文件，退出")
         return
@@ -135,16 +225,20 @@ def main():
         (KX, KY, TW, TH, TW * TH / 1e9, dlon * 111320 * math.cos(math.radians(c_lat))))
 
     # 创建输出
+    # 用「RGB + Alpha 第4波段」而不是 per-dataset mask：
+    #   带内部 mask 的 GTiff 无法建内部金字塔（GDAL 只能退化成外挂 .ovr，且 mask 无金字塔），
+    #   而 alpha 是普通波段，金字塔可以内部建，Pro/QGIS 都直接认透明。
     out_path = os.path.join(out, args.name + ".tif")
     drv = gdal.GetDriverByName("GTiff")
-    ds = drv.Create(out_path, TW, TH, 3, gdal.GDT_Byte,
+    ds = drv.Create(out_path, TW, TH, 4, gdal.GDT_Byte,
                     options=["COMPRESS=LZW", "PREDICTOR=2", "TILED=YES",
                              "BLOCKXSIZE=512", "BLOCKYSIZE=512",
-                             "BIGTIFF=YES", "PHOTOMETRIC=RGB", "NUM_THREADS=ALL_CPUS"])
+                             "BIGTIFF=YES", "PHOTOMETRIC=RGB", "ALPHA=YES",
+                             "NUM_THREADS=ALL_CPUS"])
     ds.SetGeoTransform([lonL_all, DLON, 0, latT_all, 0, -DLAT])
     ds.SetProjection(PRJ_WKT)
-    ds.CreateMaskBand(gdal.GMF_PER_DATASET)
-    mb = ds.GetRasterBand(1).GetMaskBand()
+    ds.GetRasterBand(4).SetColorInterpretation(gdal.GCI_AlphaBand)
+    ab = ds.GetRasterBand(4)
 
     single_dir = os.path.join(out, "单幅_geo")
     if args.keep_single:
@@ -152,7 +246,7 @@ def main():
 
     ok = fail = 0
     t0 = time.time()
-    for i, (row, col, path) in enumerate(sheets, 1):
+    for i, (row, col, path, sid) in enumerate(sheets, 1):
         try:
             if args.skip_frame:
                 # 假设图已裁到内图廓，直接用整图
@@ -161,11 +255,14 @@ def main():
                 ang = 0.0
                 L, R, T, B = 0, W, 0, H
                 werr = herr = 0.0
+                dpi = inset = 0.0
+                mth = "skip"
             else:
                 d = detect(path, row, col, args.base_lat, args.base_lon)
                 im, W, H, ang = d["im"], d["W"], d["H"], d["ang"]
                 L, R, T, B = d["L"], d["R"], d["T"], d["B"]
                 werr, herr = d["werr"], d["herr"]
+                dpi, inset, mth = d["dpi"], d["inset"], d["method"]
 
             lonL, latB, lonR, latT = sheet_box(row, col, args.base_lat, args.base_lon)
             cx, cy = W / 2.0, H / 2.0
@@ -184,10 +281,10 @@ def main():
             yo = int(round((latT_all - latT) / DLAT))
             for b in range(3):
                 ds.GetRasterBand(b + 1).WriteArray(a[:, :, b], xo, yo)
-            mb.WriteArray(np.full((KY, KX), 255, np.uint8), xo, yo)
+            ab.WriteArray(np.full((KY, KX), 255, np.uint8), xo, yo)
 
             if args.keep_single:
-                nm = "%s%03d_%d%03d.tif" % ("F49G" if False else "F49G", row, col)
+                nm = os.path.splitext(os.path.basename(path))[0] + ".tif"
                 sp = os.path.join(single_dir, nm)
                 sds = drv.Create(sp, KX, KY, 3, gdal.GDT_Byte,
                                  options=["COMPRESS=LZW", "TILED=YES", "PHOTOMETRIC=RGB"])
@@ -198,8 +295,9 @@ def main():
                 sds.FlushCache(); sds = None
 
             ok += 1
-            log("%3d/%d  R%03dC%03d  ang%+.2f  werr%4.0f herr%4.0f  off(%d,%d)" %
-                (i, len(sheets), row, col, ang, werr, herr, xo, yo))
+            log("%3d/%d  R%03dC%03d  ang%+.2f  werr%4.0f herr%4.0f  off(%d,%d)  "
+                "dpi%.0f inset%.0f %s" %
+                (i, len(sheets), row, col, ang, werr, herr, xo, yo, dpi, inset, mth))
         except Exception as e:
             fail += 1
             log("!! %3d/%d R%03dC%03d 失败: %s" % (i, len(sheets), row, col, e))
@@ -209,59 +307,46 @@ def main():
                 (el / 60, el / i * (len(sheets) - i) / 60))
 
     ds.FlushCache()
-    log("写入完成 ok=%d fail=%d，建金字塔…" % (ok, fail))
-    try:
-        ds.BuildOverviews("AVERAGE", [2, 4, 8, 16, 32], options=gdal.TermProgress_nocb)
-    except Exception as e:
-        log("   !! BuildOverviews 失败（大图常见），改用 gdaladdo 命令行重建：%s" % e)
     ds = None
+    log("写入完成 ok=%d fail=%d，建金字塔…" % (ok, fail))
+    build_overviews_internal(out_path, log)
     log("完成 %.1f MB，用时 %.1f 分" % (os.path.getsize(out_path) / 1048576.0, (time.time() - t0) / 60))
 
-    # 可选：去黑边出透明版（把 <= black_threshold 的像素设为 NoData + 显式 mask band）
+    # 可选：去黑边出透明版（把 <= black_threshold 的像素设为透明）
     if args.remove_black:
         thr = args.black_threshold
         out_nodata = os.path.join(out, args.name + "_去黑边.tif")
-        log("去黑边：阈值<=%d 设为 NoData，输出 %s" % (thr, os.path.basename(out_nodata)))
+        log("去黑边：值<=%d 设为透明，输出 %s" % (thr, os.path.basename(out_nodata)))
         try:
-            # 关键：-a_nodata 只写元数据，Pro 可能误判为 alpha 通道导致黑边不透明。
-            # 必须显式写 mask band（值<=阈值 -> mask=0 无效），分块处理避免内存爆。
+            # 关键：只写 nodata 元数据不够（Pro 可能当成 alpha 通道忽略），
+            # 也要避免 4 波段 alpha 的坑——这里直接复制成 4 波段 RGBA，alpha 由黑色判定。
+            # 分块处理，避免整幅 ReadAsArray 内存爆。
             sds = gdal.Open(out_path)
             W, H = sds.RasterXSize, sds.RasterYSize
-            dds = drv.Create(out_nodata, W, H, 3, gdal.GDT_Byte,
+            dds = drv.Create(out_nodata, W, H, 4, gdal.GDT_Byte,
                              options=["COMPRESS=LZW", "TILED=YES", "BIGTIFF=YES",
-                                      "PHOTOMETRIC=RGB", "NUM_THREADS=ALL_CPUS"])
+                                      "PHOTOMETRIC=RGB", "ALPHA=YES", "NUM_THREADS=ALL_CPUS"])
             dds.SetGeoTransform(sds.GetGeoTransform())
             dds.SetProjection(sds.GetProjection())
+            dds.GetRasterBand(4).SetColorInterpretation(gdal.GCI_AlphaBand)
             for b in range(1, 4):
                 dds.GetRasterBand(b).SetNoDataValue(0)
-            dds.CreateMaskBand(gdal.GMF_PER_DATASET)
-            mask = dds.GetRasterBand(1).GetMaskBand()
             BS = 4096
             for y in range(0, H, BS):
                 for x in range(0, W, BS):
                     w = min(BS, W - x); h = min(BS, H - y)
                     r0 = sds.GetRasterBand(1).ReadAsArray(x, y, w, h)
-                    m = np.where(r0 <= thr, 0, 255).astype(np.uint8)
-                    mask.WriteArray(m, x, y)
+                    a0 = sds.GetRasterBand(4).ReadAsArray(x, y, w, h) \
+                        if sds.RasterCount >= 4 else np.full((h, w), 255, np.uint8)
+                    m = np.where((r0 <= thr) | (a0 == 0), 0, 255).astype(np.uint8)
+                    dds.GetRasterBand(4).WriteArray(m, x, y)
                     for b in range(1, 4):
                         a = sds.GetRasterBand(b).ReadAsArray(x, y, w, h)
                         dds.GetRasterBand(b).WriteArray(a, x, y)
-                    del r0, m, a
+                    del r0, a0, m, a
             dds.FlushCache(); dds = None; sds = None
             log("去黑边完成 %.1f MB，重建金字塔…" % (os.path.getsize(out_nodata) / 1048576.0))
-            import subprocess, shutil
-            addo = shutil.which("gdaladdo") or \
-                   r"D:\Program Files\ArcGIS\Pro\bin\Python\envs\arcgispro-py3\Library\bin\gdaladdo.exe"
-            r2 = subprocess.run([addo, "-r", "average",
-                                 "--config", "COMPRESS_OVERVIEW", "LZW",
-                                 "--config", "BIGTIFF_OVERVIEW", "YES",
-                                 "--config", "GDAL_NUM_THREADS", "ALL_CPUS",
-                                 out_nodata, "2", "4", "8", "16", "32"],
-                                capture_output=True, text=True)
-            if r2.returncode == 0:
-                log("去黑边文件金字塔完成")
-            else:
-                log("   !! 金字塔重建失败: %s" % (r2.stderr[-300:] if r2.stderr else "unknown"))
+            rebuild_overviews(out_nodata, log)
         except Exception as e:
             log("   !! 去黑边失败: %s" % e)
 
